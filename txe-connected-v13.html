@@ -121,7 +121,7 @@ async function openDemo(n){if(!txeAllowed)return;let x=moves.find(v=>v.source_nu
 function closeDemo(){demoRequest++;if($('demoDialog').open)$('demoDialog').close();$('demoPlayer').replaceChildren()}
 $('demoDialog').addEventListener('close',()=>{demoRequest++;$('demoPlayer').replaceChildren()});
 function setFilter(f){filter=f;renderLibrary()}
-function showSettings(name){$('settingsTitle').textContent=name;go('settings');$('notificationPanel').hidden=name!=='Notifications';$('settingsPreview').hidden=name==='Notifications';if(name==='Notifications')npLoad()}
+function showSettings(name){$('settingsTitle').textContent=name;history.replaceState(null,'','#settings');go('settings');$('notificationPanel').hidden=name!=='Notifications';$('settingsPreview').hidden=name==='Notifications';if(name==='Notifications')npLoad()}
 function changeAvatar(input){if(!input.files[0])return;const reader=new FileReader();reader.onload=()=>{$('avatar').style.background=`center/cover url("${reader.result}")`;$('avatar').textContent='';toast(['You look amazing! ♡','Okay, gorgeous! ✨','Love this for you! ♡','Looking lovely! ✨',"You're glowing!",'That’s the one! ✨'][Math.floor(Math.random()*6)])};reader.readAsDataURL(input.files[0])}
 function photoAdded(input){if(!input.files[0])return;let reader=new FileReader();reader.onload=()=>{$('photoPreview').style.background=`center/cover url("${reader.result}")`;$('photoPreview').textContent='';toast('Added to your private preview journal ♡')};reader.readAsDataURL(input.files[0])}
 function escapeHTML(v){return String(v).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
