@@ -1,0 +1,1 @@
+{"id": "/txe-app-test/txe-connected-v13.html", "name": "The Exclusive Edit", "short_name": "TXE", "start_url": "./txe-connected-v13.html", "scope": "./", "display": "standalone", "background_color": "#fffafc", "theme_color": "#fffafc", "icons": [{"src": "txe-v13-icon.png", "sizes": "192x192", "type": "image/png"}]}
