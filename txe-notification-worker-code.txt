@@ -1,0 +1,113 @@
+import { createClient } from "npm:@supabase/supabase-js@2";
+import webpush from "npm:web-push@3.6.7";
+import { createECDH, timingSafeEqual } from "node:crypto";
+import { Buffer } from "node:buffer";
+
+function safeReason(body: unknown) {
+  try {
+    const parsed = JSON.parse(String(body));
+    const reason = parsed.reason ?? parsed.error;
+
+    if (
+      typeof reason === "string" &&
+      /^[a-zA-Z0-9_-]{1,80}$/.test(reason)
+    ) {
+      return reason;
+    }
+  } catch {
+    // Do not log raw provider responses.
+  }
+
+  return "UnknownProviderReason";
+}
+
+
+function safeCode(err: unknown) {
+  const e = err as {code?: unknown, name?: unknown};
+  return {code: typeof e?.code === "string" && /^[A-Za-z0-9_-]{1,40}$/.test(e.code) ? e.code : "unknown", name: typeof e?.name === "string" && /^[A-Za-z0-9_-]{1,40}$/.test(e.name) ? e.name : "unknown"};
+}
+
+Deno.serve(async (req) => {
+  const reply = (data: unknown, status = 200) => Response.json(data, { status });
+  if (req.method !== "POST") return reply({error:"Method not allowed"},405);
+  const secret = Deno.env.get("TXE_WORKER_SECRET");
+  const supplied = req.headers.get("x-txe-worker-secret") || "";
+  if (!secret || secret.length < 32 || supplied.length !== secret.length || !timingSafeEqual(Buffer.from(supplied), Buffer.from(secret))) return reply({error:"Unauthorized"},401);
+  let stage = "configuration";
+  try {
+    const db = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!, {auth:{persistSession:false,autoRefreshToken:false}});
+    const privateKey = Deno.env.get("VAPID_PRIVATE_KEY")?.trim();
+    const subject = Deno.env.get("VAPID_SUBJECT")?.trim();
+    if (!privateKey || !subject) throw new Error("Missing push configuration");
+    const ecdh = createECDH("prime256v1");
+    ecdh.setPrivateKey(Buffer.from(privateKey,"base64url"));
+    const publicKey = Buffer.from(ecdh.getPublicKey(undefined,"uncompressed")).toString("base64url");
+    const body = await req.json().catch(()=>({}));
+    if (body.action === "health") return reply({ready:true});
+    if (body.action !== "run") return reply({error:"Invalid action"},400);
+    stage = "queue_reminders";
+    const {error: queueError} = await db.rpc("txe_queue_reminders");
+    if(queueError) throw queueError;
+    stage = "read_queue";
+    const {data: jobs,error} = await db.from("notification_queue").select("*").eq("status","pending").in("notification_type",["workout","program_update","community_message","food"]).lte("scheduled_at",new Date().toISOString()).order("scheduled_at").limit(10);
+    if(error) throw error;
+    let sent=0,failed=0,cancelled=0;
+    for(const job of jobs || []) {
+      stage = "claim_job";
+      const {data: claimed,error: claimError} = await db.from("notification_queue").update({status:"processing",attempts:job.attempts+1}).eq("id",job.id).eq("status","pending").select("id").maybeSingle();
+      if(claimError) throw claimError;
+      if(!claimed) continue;
+      const finish = async (status:string) => {
+        stage = "finish_job";
+        const {error} = await db.from("notification_queue").update({status,sent_at:status==="sent"?new Date().toISOString():null}).eq("id",job.id).eq("status","processing");
+        if(error) throw error;
+      };
+      try {
+        const [a,m,p,d,l] = await Promise.all([
+          db.from("admins").select("user_id").eq("user_id",job.user_id).maybeSingle(),
+          db.from("memberships").select("status,access_until,coaching_access_until,beta_access_until").eq("user_id",job.user_id).maybeSingle(),
+          db.from("notification_preferences").select("workout_reminders,program_updates,community_messages,food_reminders").eq("user_id",job.user_id).maybeSingle(),
+          db.from("push_subscriptions").select("id,endpoint,p256dh,auth_key").eq("user_id",job.user_id).limit(10),
+          db.from("legal_acceptances").select("document_key").eq("user_id",job.user_id).eq("document_version","draft-1.0")
+        ]);
+        for (const [lookup, result] of [["admins",a],["memberships",m],["preferences",p],["devices",d],["legal",l]] as const) {
+          if(result.error) { console.error("WORKER LOOKUP FAILED", {lookup,...safeCode(result.error)}); throw result.error; }
+        }
+        const enabled = job.notification_type === "workout" ? p.data?.workout_reminders : job.notification_type === "program_update" ? p.data?.program_updates : job.notification_type === "community_message" ? p.data?.community_messages : job.notification_type === "food" ? p.data?.food_reminders : false;
+        const keys=new Set(l.data?.map(x=>x.document_key));
+        const core=["age_confirmation","terms","privacy","fitness_waiver"].every(k=>keys.has(k));
+        const now=Date.now();const eligible=core&&((m.data?.status==="active"&&Date.parse(m.data.access_until)>now&&keys.has("membership"))||(Date.parse(m.data?.coaching_access_until??"")>now&&keys.has("private_coaching"))||Date.parse(m.data?.beta_access_until??"")>now);
+        if((!a.data&&(!eligible||(job.notification_type==="community_message"&&!keys.has("community"))))||!enabled||!d.data?.length||Date.now()-Date.parse(job.scheduled_at)>300000){await finish("cancelled");cancelled++;continue;}
+        stage = "push_delivery";
+        let accepted=0;
+        for(const device of d.data){
+          try{
+            const url=new URL(device.endpoint);
+            const allowed=url.hostname==="web.push.apple.com"||url.hostname.endsWith(".push.apple.com")||url.hostname==="fcm.googleapis.com"||url.hostname==="updates.push.services.mozilla.com";
+            if(url.protocol!=="https:"||url.username||url.password||url.port||!allowed) { console.error("WORKER ENDPOINT REJECTED"); continue; }
+            const details=webpush.generateRequestDetails({endpoint:device.endpoint,keys:{p256dh:device.p256dh,auth:device.auth_key}},JSON.stringify({title:job.title,body:job.body,url:"/txe-app-test/txe-connected-v13.html"}),{TTL:60,urgency:"normal",contentEncoding:"aes128gcm",vapidDetails:{subject,publicKey,privateKey}});
+            const headers=new Headers(details.headers);
+            const vapid=webpush.getVapidHeaders(url.origin,subject,publicKey,privateKey,"aes128gcm",Math.floor(Date.now()/1000)+3600);
+            for(const [k,v] of Object.entries(vapid)) headers.set(k,String(v));
+            headers.delete("content-length");
+            const response=await fetch(device.endpoint,{method:"POST",headers,body:details.body,redirect:"error",signal:AbortSignal.timeout(10000)});
+            if(response.ok) { accepted++; console.log("WORKER PUSH ACCEPTED", {status:response.status}); }
+            else {
+              console.error("WORKER PUSH REJECTED", {status:response.status,reason:safeReason(await response.text())});
+              if(response.status===404||response.status===410) await db.from("push_subscriptions").delete().eq("id",device.id).eq("user_id",job.user_id);
+            }
+          }catch(err){console.error("WORKER DEVICE FAILED",safeCode(err));}
+        }
+        await finish(accepted?"sent":"failed");
+        if(accepted)sent++;else failed++;
+      }catch(err){console.error("WORKER JOB FAILED",{stage,...safeCode(err)});await finish("failed");failed++;}
+    }
+    if(sent||failed||cancelled) console.log("WORKER RESULT",{sent,failed,cancelled});
+    return reply({sent,failed,cancelled});
+  }catch(err){
+    const e = err as {code?: unknown};
+    const code = typeof e?.code === "string" && /^[A-Z0-9_]{1,40}$/.test(e.code) ? e.code : "unknown";
+    console.error("Worker failed", {stage, code});
+    return reply({error:"Worker failed",stage,code},500);
+  }
+});

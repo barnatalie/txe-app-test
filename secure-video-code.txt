@@ -1,0 +1,101 @@
+import { createClient } from "npm:@supabase/supabase-js@2";
+
+const headers = {
+  "Access-Control-Allow-Origin": "https://barnatalie.github.io",
+  "Access-Control-Allow-Headers":
+    "authorization, x-client-info, apikey, content-type",
+  "Access-Control-Allow-Methods": "POST, OPTIONS",
+  "Content-Type": "application/json",
+  "Cache-Control": "no-store",
+};
+
+function reply(data: object, status = 200) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers,
+  });
+}
+
+Deno.serve(async (req) => {
+  if (req.method === "OPTIONS") {
+    return new Response(null, { headers });
+  }
+
+  if (req.method !== "POST") {
+    return reply({ error: "Method not allowed" }, 405);
+  }
+
+  try {
+    const auth = req.headers.get("Authorization");
+
+    if (!auth?.startsWith("Bearer ")) {
+      return reply({ error: "Login required" }, 401);
+    }
+
+    const supabase = createClient(
+      Deno.env.get("SUPABASE_URL")!,
+      Deno.env.get("SUPABASE_ANON_KEY")!,
+      {
+        global: {
+          headers: { Authorization: auth },
+        },
+        auth: {
+          persistSession: false,
+          autoRefreshToken: false,
+        },
+      }
+    );
+
+    const { data: { user }, error: authError } =
+      await supabase.auth.getUser(auth.slice(7));
+
+    if (authError || !user) {
+      return reply({ error: "Invalid login" }, 401);
+    }
+
+    const { data: allowed, error: accessError } = await supabase.rpc("txe_has_access");
+    if (accessError) return reply({ error: "Access check failed" }, 500);
+    if (allowed !== true) return reply({ error: "Active access and agreements required" }, 403);
+    const expires = Math.floor(Date.now() / 1000) + 300;
+
+    const { videoId } = await req.json();
+
+    if (
+      typeof videoId !== "string" ||
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(videoId)
+    ) {
+      return reply({ error: "Invalid video ID" }, 400);
+    }
+
+    const key = Deno.env.get("BUNNY_TOKEN_KEY");
+
+    if (!key) {
+      return reply({
+        error: "Video configuration missing"
+      }, 500);
+    }
+
+    const input = new TextEncoder().encode(
+      key + videoId + expires
+    );
+
+    const hash = await crypto.subtle.digest(
+      "SHA-256",
+      input
+    );
+
+    const token = Array.from(new Uint8Array(hash))
+      .map(b => b.toString(16).padStart(2, "0"))
+      .join("");
+
+    const url =
+      `https://player.mediadelivery.net/embed/828696/${videoId}` +
+      `?token=${token}&expires=${expires}` +
+      "&autoplay=true&loop=true&muted=true&preload=false&responsive=true";
+
+    return reply({ url, expires });
+
+  } catch {
+    return reply({ error: "Request failed" }, 500);
+  }
+});
